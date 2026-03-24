@@ -44,6 +44,7 @@
 #include <linux/lockdep.h>
 #include <linux/minmax.h>
 #include <linux/mm.h>
+#include <linux/mmu_context.h>
 #include <linux/module.h>
 #include <linux/mutex_api.h>
 #include <linux/plist.h>
@@ -220,7 +221,11 @@ static inline int dl_policy(int policy)
 static inline bool valid_policy(int policy)
 {
 	return idle_policy(policy) || fair_policy(policy) ||
-		rt_policy(policy) || dl_policy(policy);
+		rt_policy(policy)
+#ifdef CONFIG_SCHED_CENTRAL
+    || policy == SCHED_CENTRAL
+#endif
+	|| dl_policy(policy);
 }
 
 static inline int task_has_idle_policy(struct task_struct *p)
@@ -2510,6 +2515,11 @@ extern const struct sched_class dl_sched_class;
 extern const struct sched_class rt_sched_class;
 extern const struct sched_class fair_sched_class;
 extern const struct sched_class idle_sched_class;
+#ifdef CONFIG_SCHED_CENTRAL
+extern const struct sched_class central_sched_class;
+extern void init_sched_central_class(void);
+extern bool sched_central_runnable(void);
+#endif
 
 #ifdef CONFIG_SCHED_CLASS_EXT
 extern const struct sched_class ext_sched_class;

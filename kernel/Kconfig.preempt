@@ -1,4 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
+config SCHED_CENTRAL
+    bool "Central queue scheduling class for vCPU dispatch"
+    depends on SMP && HIGH_RES_TIMERS
+    default n
 
 config PREEMPT_NONE_BUILD
 	bool
