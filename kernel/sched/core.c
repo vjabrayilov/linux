@@ -4458,7 +4458,11 @@ static void __sched_fork(unsigned long clone_flags, struct task_struct *p)
 	p->rt.time_slice	= sched_rr_timeslice;
 	p->rt.on_rq		= 0;
 	p->rt.on_list		= 0;
-
+#ifdef CONFIG_SCHED_CENTRAL
+	INIT_LIST_HEAD(&p->central.run_node);
+	p->central.running_cpu = -1;
+	p->central.queued = false;
+#endif
 #ifdef CONFIG_SCHED_CLASS_EXT
 	init_scx_entity(&p->scx);
 #endif
@@ -4708,15 +4712,7 @@ int sched_fork(unsigned long clone_flags, struct task_struct *p)
 
 	scx_pre_fork(p);
 
-	if (rt_prio(p->prio)) {
-		p->sched_class = &rt_sched_class;
-#ifdef CONFIG_SCHED_CLASS_EXT
-	} else if (task_should_scx(p->policy)) {
-		p->sched_class = &ext_sched_class;
-#endif
-	} else {
-		p->sched_class = &fair_sched_class;
-	}
+	p->sched_class = __setscheduler_class(p->policy, p->prio);
 
 	init_entity_runnable_average(&p->se);
 
@@ -5137,6 +5133,230 @@ prepare_task_switch(struct rq *rq, struct task_struct *prev,
 	prepare_arch_switch(next);
 }
 
+#ifdef CONFIG_SCHED_CENTRAL
+struct sched_central_overhead_cpu {
+	u64	last_expire_ns;
+	u64	last_resched_set_ns;
+	u64	last_schedule_entry_ns;
+	u64	last_pick_done_ns;
+	u64	timer_fires;
+	u64	self_paths;
+	u64	switch_paths;
+	u64	sum_overshoot_ns;
+	u64	sum_irq_to_resched_ns;
+	u64	sum_resched_to_schedule_ns;
+	u64	sum_schedule_self_ns;
+	u64	sum_schedule_switch_ns;
+	u64	sum_pick_to_restart_self_ns;
+	u64	sum_pick_to_finish_switch_ns;
+	u64	sum_expire_to_restart_self_ns;
+	u64	sum_expire_to_finish_switch_ns;
+	bool	pending_path;
+	bool	pending_is_self;
+	unsigned long next_report;
+};
+
+static DEFINE_PER_CPU(struct sched_central_overhead_cpu, sched_central_overhead);
+
+static __always_inline struct sched_central_overhead_cpu *
+sched_central_overhead_cpu_ptr(int cpu)
+{
+	return per_cpu_ptr(&sched_central_overhead, cpu);
+}
+
+void sched_central_overhead_timer(struct rq *rq, u64 expire_clock_ns,
+				  u64 resched_set_clock_ns, u64 overshoot_ns)
+{
+	struct sched_central_overhead_cpu *ovh;
+
+	if (!sched_central_debug_enabled())
+		return;
+
+	ovh = sched_central_overhead_cpu_ptr(cpu_of(rq));
+	ovh->last_expire_ns = expire_clock_ns;
+	ovh->last_resched_set_ns = resched_set_clock_ns;
+	ovh->timer_fires++;
+	ovh->sum_overshoot_ns += overshoot_ns;
+	if (resched_set_clock_ns > expire_clock_ns)
+		ovh->sum_irq_to_resched_ns += resched_set_clock_ns - expire_clock_ns;
+}
+
+void sched_central_overhead_schedule_entry(struct rq *rq)
+{
+	struct sched_central_overhead_cpu *ovh;
+	u64 now;
+
+	if (!sched_central_debug_enabled())
+		return;
+
+	ovh = sched_central_overhead_cpu_ptr(cpu_of(rq));
+	if (!ovh->last_resched_set_ns)
+		return;
+
+	now = local_clock();
+	if (now > ovh->last_resched_set_ns)
+		ovh->sum_resched_to_schedule_ns += now - ovh->last_resched_set_ns;
+	ovh->last_schedule_entry_ns = now;
+}
+
+void sched_central_overhead_pick(struct rq *rq, bool self)
+{
+	struct sched_central_overhead_cpu *ovh;
+	u64 now;
+
+	if (!sched_central_debug_enabled())
+		return;
+
+	ovh = sched_central_overhead_cpu_ptr(cpu_of(rq));
+	now = local_clock();
+
+	if (ovh->last_schedule_entry_ns && now > ovh->last_schedule_entry_ns) {
+		if (self)
+			ovh->sum_schedule_self_ns += now - ovh->last_schedule_entry_ns;
+		else
+			ovh->sum_schedule_switch_ns += now - ovh->last_schedule_entry_ns;
+	}
+
+	ovh->last_pick_done_ns = now;
+	ovh->pending_path = true;
+	ovh->pending_is_self = self;
+}
+
+void sched_central_overhead_abort(struct rq *rq)
+{
+	struct sched_central_overhead_cpu *ovh;
+
+	if (!sched_central_debug_enabled())
+		return;
+
+	ovh = sched_central_overhead_cpu_ptr(cpu_of(rq));
+	ovh->pending_path = false;
+	ovh->pending_is_self = false;
+	ovh->last_schedule_entry_ns = 0;
+	ovh->last_pick_done_ns = 0;
+}
+
+void sched_central_overhead_slice_start(struct rq *rq, u64 start_clock_ns)
+{
+	struct sched_central_overhead_cpu *ovh;
+
+	if (!sched_central_debug_enabled())
+		return;
+
+	ovh = sched_central_overhead_cpu_ptr(cpu_of(rq));
+	if (!ovh->pending_path || !ovh->pending_is_self)
+		return;
+
+	if (start_clock_ns > ovh->last_pick_done_ns)
+		ovh->sum_pick_to_restart_self_ns += start_clock_ns - ovh->last_pick_done_ns;
+	if (ovh->last_expire_ns && start_clock_ns > ovh->last_expire_ns)
+		ovh->sum_expire_to_restart_self_ns += start_clock_ns - ovh->last_expire_ns;
+
+	ovh->self_paths++;
+	ovh->pending_path = false;
+	ovh->pending_is_self = false;
+	ovh->last_schedule_entry_ns = 0;
+	ovh->last_pick_done_ns = 0;
+}
+
+void sched_central_overhead_finish_switch(struct rq *rq)
+{
+	struct sched_central_overhead_cpu *ovh;
+	u64 now;
+
+	if (!sched_central_debug_enabled())
+		return;
+
+	ovh = sched_central_overhead_cpu_ptr(cpu_of(rq));
+	if (!ovh->pending_path || ovh->pending_is_self)
+		return;
+
+	now = local_clock();
+	if (now > ovh->last_pick_done_ns)
+		ovh->sum_pick_to_finish_switch_ns += now - ovh->last_pick_done_ns;
+	if (ovh->last_expire_ns && now > ovh->last_expire_ns)
+		ovh->sum_expire_to_finish_switch_ns += now - ovh->last_expire_ns;
+
+	ovh->switch_paths++;
+	ovh->pending_path = false;
+	ovh->pending_is_self = false;
+	ovh->last_schedule_entry_ns = 0;
+	ovh->last_pick_done_ns = 0;
+}
+
+void sched_central_overhead_maybe_report(struct rq *rq)
+{
+	struct sched_central_overhead_cpu *ovh;
+	u64 timer_fires;
+	u64 self_paths;
+	u64 switch_paths;
+	u64 avg_overshoot_ns;
+	u64 avg_irq_to_resched_ns;
+	u64 avg_resched_to_schedule_ns;
+	u64 avg_schedule_self_ns;
+	u64 avg_schedule_switch_ns;
+	u64 avg_pick_to_restart_self_ns;
+	u64 avg_pick_to_finish_switch_ns;
+	u64 avg_expire_to_restart_self_ns;
+	u64 avg_expire_to_finish_switch_ns;
+
+	if (!sched_central_debug_enabled())
+		return;
+
+	ovh = sched_central_overhead_cpu_ptr(cpu_of(rq));
+	if (time_before(jiffies, READ_ONCE(ovh->next_report)))
+		return;
+
+	timer_fires = ovh->timer_fires;
+	self_paths = ovh->self_paths;
+	switch_paths = ovh->switch_paths;
+	avg_overshoot_ns = timer_fires ? ovh->sum_overshoot_ns / timer_fires : 0;
+	avg_irq_to_resched_ns = timer_fires ?
+		ovh->sum_irq_to_resched_ns / timer_fires : 0;
+	avg_resched_to_schedule_ns = timer_fires ?
+		ovh->sum_resched_to_schedule_ns / timer_fires : 0;
+	avg_schedule_self_ns = self_paths ?
+		ovh->sum_schedule_self_ns / self_paths : 0;
+	avg_schedule_switch_ns = switch_paths ?
+		ovh->sum_schedule_switch_ns / switch_paths : 0;
+	avg_pick_to_restart_self_ns = self_paths ?
+		ovh->sum_pick_to_restart_self_ns / self_paths : 0;
+	avg_pick_to_finish_switch_ns = switch_paths ?
+		ovh->sum_pick_to_finish_switch_ns / switch_paths : 0;
+	avg_expire_to_restart_self_ns = self_paths ?
+		ovh->sum_expire_to_restart_self_ns / self_paths : 0;
+	avg_expire_to_finish_switch_ns = switch_paths ?
+		ovh->sum_expire_to_finish_switch_ns / switch_paths : 0;
+
+	pr_info("sched_central_ovh: cpu=%d timer_fires=%llu self=%llu switch=%llu avg_overshoot_ns=%llu avg_irq_to_resched_ns=%llu avg_resched_to_schedule_ns=%llu avg_schedule_self_ns=%llu avg_schedule_switch_ns=%llu avg_pick_to_restart_self_ns=%llu avg_pick_to_finish_switch_ns=%llu avg_expire_to_restart_self_ns=%llu avg_expire_to_finish_switch_ns=%llu\n",
+		cpu_of(rq),
+		(unsigned long long)timer_fires,
+		(unsigned long long)self_paths,
+		(unsigned long long)switch_paths,
+		(unsigned long long)avg_overshoot_ns,
+		(unsigned long long)avg_irq_to_resched_ns,
+		(unsigned long long)avg_resched_to_schedule_ns,
+		(unsigned long long)avg_schedule_self_ns,
+		(unsigned long long)avg_schedule_switch_ns,
+		(unsigned long long)avg_pick_to_restart_self_ns,
+		(unsigned long long)avg_pick_to_finish_switch_ns,
+		(unsigned long long)avg_expire_to_restart_self_ns,
+		(unsigned long long)avg_expire_to_finish_switch_ns);
+
+	memset(ovh, 0, sizeof(*ovh));
+	ovh->next_report = jiffies + HZ;
+}
+#else
+void sched_central_overhead_timer(struct rq *rq, u64 expire_clock_ns,
+				  u64 resched_set_clock_ns, u64 overshoot_ns) { }
+void sched_central_overhead_schedule_entry(struct rq *rq) { }
+void sched_central_overhead_pick(struct rq *rq, bool self) { }
+void sched_central_overhead_abort(struct rq *rq) { }
+void sched_central_overhead_slice_start(struct rq *rq, u64 start_clock_ns) { }
+void sched_central_overhead_finish_switch(struct rq *rq) { }
+void sched_central_overhead_maybe_report(struct rq *rq) { }
+#endif
+
 /**
  * finish_task_switch - clean up after a task-switch
  * @prev: the thread we just switched away from.
@@ -5193,6 +5413,7 @@ static struct rq *finish_task_switch(struct task_struct *prev)
 	 * transition, resulting in a double drop.
 	 */
 	prev_state = READ_ONCE(prev->__state);
+	sched_central_overhead_finish_switch(rq);
 	vtime_task_switch(prev);
 	perf_event_task_sched_in(prev, current);
 	finish_task(prev);
@@ -5966,7 +6187,11 @@ __pick_next_task(struct rq *rq, struct task_struct *prev, struct rq_flags *rf)
 	 * opportunity to pull in more work from other CPUs.
 	 */
 	if (likely(!sched_class_above(prev->sched_class, &fair_sched_class) &&
-		   rq->nr_running == rq->cfs.h_nr_running)) {
+		   rq->nr_running == rq->cfs.h_nr_running
+#ifdef CONFIG_SCHED_CENTRAL
+		   && !sched_central_runnable()
+#endif
+		   )) {
 
 		p = pick_next_task_fair(rq, prev, rf);
 		if (unlikely(p == RETRY_TASK))
@@ -6596,6 +6821,7 @@ static void __sched notrace __schedule(int sched_mode)
 	rq->clock_update_flags <<= 1;
 	update_rq_clock(rq);
 	rq->clock_update_flags = RQCF_UPDATED;
+	sched_central_overhead_schedule_entry(rq);
 
 	switch_count = &prev->nivcsw;
 
@@ -7035,7 +7261,10 @@ const struct sched_class *__setscheduler_class(int policy, int prio)
 
 	if (rt_prio(prio))
 		return &rt_sched_class;
-
+#ifdef CONFIG_SCHED_CENTRAL
+	if (policy == SCHED_CENTRAL)
+		return &central_sched_class;
+#endif
 #ifdef CONFIG_SCHED_CLASS_EXT
 	if (task_should_scx(policy))
 		return &ext_sched_class;
@@ -8373,7 +8602,12 @@ void __init sched_init(void)
 	BUG_ON(!sched_class_above(&stop_sched_class, &dl_sched_class));
 #endif
 	BUG_ON(!sched_class_above(&dl_sched_class, &rt_sched_class));
+#ifdef CONFIG_SCHED_CENTRAL
+	BUG_ON(!sched_class_above(&rt_sched_class, &central_sched_class));
+	BUG_ON(!sched_class_above(&central_sched_class, &fair_sched_class));
+#else
 	BUG_ON(!sched_class_above(&rt_sched_class, &fair_sched_class));
+#endif
 	BUG_ON(!sched_class_above(&fair_sched_class, &idle_sched_class));
 #ifdef CONFIG_SCHED_CLASS_EXT
 	BUG_ON(!sched_class_above(&fair_sched_class, &ext_sched_class));
@@ -8557,6 +8791,9 @@ void __init sched_init(void)
 	init_sched_fair_class();
 	init_sched_ext_class();
 
+#ifdef CONFIG_SCHED_CENTRAL
+	init_sched_central_class();
+#endif
 	psi_init();
 
 	init_uclamp();

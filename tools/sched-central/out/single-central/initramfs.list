@@ -1,0 +1,6 @@
+dir /dev 0755 0 0
+nod /dev/console 0600 0 0 c 5 1
+dir /proc 0555 0 0
+dir /sys 0555 0 0
+dir /tmp 1777 0 0
+file /init /users/vj2267/virt/linux/tools/sched-central/out/single-central/init 0755 0 0

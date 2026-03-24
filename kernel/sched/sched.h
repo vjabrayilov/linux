@@ -7,6 +7,7 @@
 
 #include <linux/sched/affinity.h>
 #include <linux/sched/autogroup.h>
+#include <linux/sched/clock.h>
 #include <linux/sched/cpufreq.h>
 #include <linux/sched/deadline.h>
 #include <linux/sched.h>
@@ -44,6 +45,7 @@
 #include <linux/lockdep.h>
 #include <linux/minmax.h>
 #include <linux/mm.h>
+#include <linux/mmu_context.h>
 #include <linux/module.h>
 #include <linux/mutex_api.h>
 #include <linux/plist.h>
@@ -220,7 +222,11 @@ static inline int dl_policy(int policy)
 static inline bool valid_policy(int policy)
 {
 	return idle_policy(policy) || fair_policy(policy) ||
-		rt_policy(policy) || dl_policy(policy);
+		rt_policy(policy)
+#ifdef CONFIG_SCHED_CENTRAL
+    || policy == SCHED_CENTRAL
+#endif
+	|| dl_policy(policy);
 }
 
 static inline int task_has_idle_policy(struct task_struct *p)
@@ -2510,6 +2516,21 @@ extern const struct sched_class dl_sched_class;
 extern const struct sched_class rt_sched_class;
 extern const struct sched_class fair_sched_class;
 extern const struct sched_class idle_sched_class;
+#ifdef CONFIG_SCHED_CENTRAL
+extern const struct sched_class central_sched_class;
+extern void init_sched_central_class(void);
+extern bool sched_central_runnable(void);
+extern bool sched_central_debug_enabled(void);
+extern void sched_central_overhead_timer(struct rq *rq, u64 expire_clock_ns,
+					 u64 resched_set_clock_ns,
+					 u64 overshoot_ns);
+extern void sched_central_overhead_schedule_entry(struct rq *rq);
+extern void sched_central_overhead_pick(struct rq *rq, bool self);
+extern void sched_central_overhead_abort(struct rq *rq);
+extern void sched_central_overhead_slice_start(struct rq *rq, u64 start_clock_ns);
+extern void sched_central_overhead_finish_switch(struct rq *rq);
+extern void sched_central_overhead_maybe_report(struct rq *rq);
+#endif
 
 #ifdef CONFIG_SCHED_CLASS_EXT
 extern const struct sched_class ext_sched_class;
