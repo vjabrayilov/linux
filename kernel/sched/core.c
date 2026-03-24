@@ -4458,7 +4458,11 @@ static void __sched_fork(unsigned long clone_flags, struct task_struct *p)
 	p->rt.time_slice	= sched_rr_timeslice;
 	p->rt.on_rq		= 0;
 	p->rt.on_list		= 0;
-
+#ifdef CONFIG_SCHED_CENTRAL
+	INIT_LIST_HEAD(&p->central.run_node);
+	p->central.running_cpu = -1;
+	p->central.queued = false;
+#endif
 #ifdef CONFIG_SCHED_CLASS_EXT
 	init_scx_entity(&p->scx);
 #endif
@@ -4708,15 +4712,7 @@ int sched_fork(unsigned long clone_flags, struct task_struct *p)
 
 	scx_pre_fork(p);
 
-	if (rt_prio(p->prio)) {
-		p->sched_class = &rt_sched_class;
-#ifdef CONFIG_SCHED_CLASS_EXT
-	} else if (task_should_scx(p->policy)) {
-		p->sched_class = &ext_sched_class;
-#endif
-	} else {
-		p->sched_class = &fair_sched_class;
-	}
+	p->sched_class = __setscheduler_class(p->policy, p->prio);
 
 	init_entity_runnable_average(&p->se);
 
@@ -5966,7 +5962,11 @@ __pick_next_task(struct rq *rq, struct task_struct *prev, struct rq_flags *rf)
 	 * opportunity to pull in more work from other CPUs.
 	 */
 	if (likely(!sched_class_above(prev->sched_class, &fair_sched_class) &&
-		   rq->nr_running == rq->cfs.h_nr_running)) {
+		   rq->nr_running == rq->cfs.h_nr_running
+#ifdef CONFIG_SCHED_CENTRAL
+		   && !sched_central_runnable()
+#endif
+		   )) {
 
 		p = pick_next_task_fair(rq, prev, rf);
 		if (unlikely(p == RETRY_TASK))
@@ -7035,7 +7035,10 @@ const struct sched_class *__setscheduler_class(int policy, int prio)
 
 	if (rt_prio(prio))
 		return &rt_sched_class;
-
+#ifdef CONFIG_SCHED_CENTRAL
+	if (policy == SCHED_CENTRAL)
+		return &central_sched_class;
+#endif
 #ifdef CONFIG_SCHED_CLASS_EXT
 	if (task_should_scx(policy))
 		return &ext_sched_class;
@@ -8373,7 +8376,12 @@ void __init sched_init(void)
 	BUG_ON(!sched_class_above(&stop_sched_class, &dl_sched_class));
 #endif
 	BUG_ON(!sched_class_above(&dl_sched_class, &rt_sched_class));
+#ifdef CONFIG_SCHED_CENTRAL
+	BUG_ON(!sched_class_above(&rt_sched_class, &central_sched_class));
+	BUG_ON(!sched_class_above(&central_sched_class, &fair_sched_class));
+#else
 	BUG_ON(!sched_class_above(&rt_sched_class, &fair_sched_class));
+#endif
 	BUG_ON(!sched_class_above(&fair_sched_class, &idle_sched_class));
 #ifdef CONFIG_SCHED_CLASS_EXT
 	BUG_ON(!sched_class_above(&fair_sched_class, &ext_sched_class));
@@ -8557,6 +8565,9 @@ void __init sched_init(void)
 	init_sched_fair_class();
 	init_sched_ext_class();
 
+#ifdef CONFIG_SCHED_CENTRAL
+	init_sched_central_class();
+#endif
 	psi_init();
 
 	init_uclamp();

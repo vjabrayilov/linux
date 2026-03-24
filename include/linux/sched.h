@@ -768,6 +768,14 @@ struct wake_q_node {
 	struct wake_q_node *next;
 };
 
+#ifdef CONFIG_SCHED_CENTRAL
+struct central_task_data {
+	struct list_head	run_node;
+	int			running_cpu;
+	bool			queued;
+};
+#endif
+
 struct kmap_ctrl {
 #ifdef CONFIG_KMAP_LOCAL
 	int				idx;
@@ -834,6 +842,9 @@ struct task_struct {
 	struct sched_dl_entity		*dl_server;
 #ifdef CONFIG_SCHED_CLASS_EXT
 	struct sched_ext_entity		scx;
+#endif
+#ifdef CONFIG_SCHED_CENTRAL
+	struct central_task_data	central;
 #endif
 	const struct sched_class	*sched_class;
 
