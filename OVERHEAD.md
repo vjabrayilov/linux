@@ -175,4 +175,45 @@ The dominant overheads are in:
 - generic scheduler entry
 - context-switch tail
 
-not in the central queue pick logic itself.
+
+## Sample Analysis
+
+What each field means in the two-central workload:
+
+  - timer_fires=9729/9759
+      - the central slice hrtimer fired about 9.7k/sec
+      - ideal for 100us is 10k/sec
+      - so effective aggregate cadence is about 102-103us
+  - self=0
+      - after startup, the same task is not being reselected
+      - that is what you want with two runnable central tasks on one CPU
+  - switch=9733/9762
+      - almost every timer fire turns into a real task-to-task switch
+      - also what you want
+  - avg_overshoot_ns=1113/1069
+      - timer callback arrives about 1.1us late on average
+      - this is pure timer-delivery slop relative to the requested 100us
+  - avg_irq_to_resched_ns=22/21
+      - inside the timer callback, time from the timestamp to after resched_curr()
+      - basically negligible
+  - avg_resched_to_schedule_ns=1909/1240
+      - time from resched_curr() in the timer interrupt to entry into __schedule()
+      - this is the biggest generic scheduler-entry cost in the path
+  - avg_schedule_switch_ns=46/43
+      - time spent in the central pick path itself deciding the next task
+      - the class logic is cheap
+  - avg_pick_to_finish_switch_ns=1342/1274
+      - time from “central picked the next task” to completed context switch
+      - this is the real switch-tail cost
+  - avg_expire_to_finish_switch_ns=2809/2553
+      - end-to-end time from timer fire to finished switch onto the next task
+      - this is the main overhead number for the two-task case
+
+  The clean steady-state interpretation is:
+
+  - timer lateness: about 1.07-1.11us
+  - interrupt-to-schedule entry: about 1.24-1.91us
+  - central class pick logic: about 0.04-0.05us
+  - post-pick switch tail: about 1.27-1.34us
+  - total timer-fire to completed switch: about 2.55-2.81us
+
